@@ -731,7 +731,16 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
         }
       }
 
-      ImmutableList<RtspMediaTrack> tracks = buildTrackList(response, uri);
+      ImmutableList<RtspMediaTrack> tracks;
+      try {
+        tracks = buildTrackList(response, uri);
+      } catch (RuntimeException e) {
+        // The tracks are built from the server's SDP alone. Parsing a codec configuration that is cut
+        // off or malformed (for example an SPS in sprop-parameter-sets) throws IllegalStateException
+        // or IndexOutOfBoundsException, which must fail this source rather than crash the app.
+        dispatchRtspError(new RtspPlaybackException("Invalid media description in SDP.", e));
+        return;
+      }
       if (tracks.isEmpty()) {
         sessionInfoListener.onSessionTimelineRequestFailed("No playable track.", /* cause= */ null);
         return;
