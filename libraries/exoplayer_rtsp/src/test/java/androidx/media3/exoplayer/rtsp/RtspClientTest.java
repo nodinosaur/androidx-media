@@ -19,6 +19,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.truth.Truth.assertThat;
 
 import android.net.Uri;
+import android.util.Base64;
 import androidx.annotation.Nullable;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Util;
@@ -31,6 +32,7 @@ import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.SocketFactory;
@@ -456,6 +458,117 @@ public final class RtspClientTest {
 
     RobolectricUtil.runMainLooperUntil(timelineRequestFailed::get);
     assertThat(rtspClient.getState()).isEqualTo(RtspClient.RTSP_STATE_UNINITIALIZED);
+  }
+
+  @Test
+  public void connectServerAndClient_sdpHasH264SpsCutOff_failsTimelineRequest() throws Exception {
+    byte[] sps = Base64.decode("Z2QAH6zZQPARabIAAAMACAAAAwGcHjBjLA==", Base64.DEFAULT);
+    // Every length of the parameter set, from empty to one byte short. A few are still readable.
+    int failed = 0;
+    for (int length = 0; length < sps.length; length++) {
+      String cutOff = Base64.encodeToString(Arrays.copyOf(sps, length), Base64.NO_WRAP);
+      if (timelineRequestFails(
+          "a=rtpmap:96 H264/90000\r\n"
+              + "a=fmtp:96 packetization-mode=1;profile-level-id=64001F;sprop-parameter-sets="
+              + cutOff
+              + ",aOvjyyLA\r\n")) {
+        failed++;
+      }
+    }
+    assertThat(failed).isGreaterThan(sps.length / 2);
+  }
+
+  @Test
+  public void connectServerAndClient_sdpHasH264Sps_updatesTimeline() throws Exception {
+    assertThat(
+            timelineRequestFails(
+                "a=rtpmap:96 H264/90000\r\n"
+                    + "a=fmtp:96 packetization-mode=1;profile-level-id=64001F;"
+                    + "sprop-parameter-sets=Z2QAH6zZQPARabIAAAMACAAAAwGcHjBjLA==,aOvjyyLA\r\n"))
+        .isFalse();
+  }
+
+  @Test
+  public void connectServerAndClient_sdpHasH265SpsCutOff_failsTimelineRequest() throws Exception {
+    byte[] sps =
+        Base64.decode("QgEBAWAAAAMAsAAAAwAAAwB4oAPAgBDlja5JG0oEAQEAAAMA", Base64.DEFAULT);
+    int failed = 0;
+    for (int length = 0; length < sps.length; length += 3) {
+      String cutOff = Base64.encodeToString(Arrays.copyOf(sps, length), Base64.NO_WRAP);
+      if (timelineRequestFails(
+          "a=rtpmap:96 H265/90000\r\n"
+              + "a=fmtp:96 sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwB4rAk=;sprop-sps="
+              + cutOff
+              + ";sprop-pps=RAHA8vA8kAA=\r\n")) {
+        failed++;
+      }
+    }
+    assertThat(failed).isGreaterThan(0);
+  }
+
+  /**
+   * Connects to a server whose DESCRIBE response holds one video track with these attributes.
+   * Returns whether the timeline request failed, and times out if the client answers neither way.
+   */
+  private boolean timelineRequestFails(String videoAttributes) throws Exception {
+    String sdp =
+        "v=0\r\n"
+            + "o=- 1600785369059721 1 IN IP4 192.168.2.176\r\n"
+            + "s=camera\r\n"
+            + "t=0 0\r\n"
+            + "a=control:*\r\n"
+            + "m=video 0 RTP/AVP 96\r\n"
+            + "c=IN IP4 0.0.0.0\r\n"
+            + videoAttributes
+            + "a=control:track1\r\n";
+    AtomicBoolean updated = new AtomicBoolean();
+    AtomicBoolean failed = new AtomicBoolean();
+    RtspServer server =
+        new RtspServer(
+            new RtspServer.ResponseProvider() {
+              @Override
+              public RtspResponse getOptionsResponse() {
+                return new RtspResponse(
+                    /* status= */ 200,
+                    new RtspHeaders.Builder()
+                        .add(RtspHeaders.PUBLIC, "OPTIONS, DESCRIBE")
+                        .build());
+              }
+
+              @Override
+              public RtspResponse getDescribeResponse(Uri requestedUri, RtspHeaders headers) {
+                return RtspTestUtils.newDescribeResponseWithSdpMessage(
+                    sdp, /* rtpPacketStreamDumps= */ ImmutableList.of(), requestedUri);
+              }
+            });
+    RtspClient client =
+        new RtspClient(
+            new SessionInfoListener() {
+              @Override
+              public void onSessionTimelineUpdated(
+                  RtspSessionTiming timing, ImmutableList<RtspMediaTrack> tracks) {
+                updated.set(true);
+              }
+
+              @Override
+              public void onSessionTimelineRequestFailed(
+                  String message, @Nullable Throwable cause) {
+                failed.set(true);
+              }
+            },
+            EMPTY_PLAYBACK_LISTENER,
+            /* userAgent= */ "ExoPlayer:RtspClientTest",
+            RtspTestUtils.getTestUri(server.startAndGetPortNumber()),
+            SocketFactory.getDefault(),
+            /* debugLoggingEnabled= */ false);
+    try {
+      client.start();
+      RobolectricUtil.runMainLooperUntil(() -> updated.get() || failed.get());
+    } finally {
+      Util.closeQuietly(client);
+      Util.closeQuietly(server);
+    }
+    return failed.get();
   }
 
   @Test
